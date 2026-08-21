@@ -1,280 +1,212 @@
--- =====================================================================
--- OneVault — Unified Shareholder Services Portal
--- Relational Database Schema (MySQL / MariaDB dialect, for XAMPP)
--- =====================================================================
--- Import this file in phpMyAdmin (or via `mysql` CLI) into an empty
--- database called `onevault` BEFORE importing seed.sql.
--- =====================================================================
+-- =======================================================
+-- Shareholders Service Portal Database Schema & Seed Data
+-- Designed for MySQL / MariaDB (XAMPP compatible)
+-- =======================================================
 
-SET NAMES utf8mb4;
+CREATE DATABASE IF NOT EXISTS `shareholder_portal_db` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+USE `shareholder_portal_db`;
+
+-- Drop tables in reverse order of foreign keys if re-running
 SET FOREIGN_KEY_CHECKS = 0;
-
--- ---------------------------------------------------------------------
--- 1. USERS  (Shareholders + Admins, one login for the whole portal)
--- ---------------------------------------------------------------------
-CREATE TABLE users (
-    user_id           BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-    full_name         VARCHAR(150)  NOT NULL,
-    pan_or_client_id  VARCHAR(20)   NOT NULL UNIQUE,   -- single login identifier
-    email             VARCHAR(150)  NOT NULL UNIQUE,
-    phone             VARCHAR(15),
-    password_hash     VARCHAR(255)  NOT NULL,
-    mfa_secret        VARCHAR(255),                    -- TOTP secret, nullable if MFA off
-    role              VARCHAR(20)   NOT NULL DEFAULT 'SHAREHOLDER',
-    status            VARCHAR(20)   NOT NULL DEFAULT 'ACTIVE',
-    created_at        TIMESTAMP     NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    last_login_at     TIMESTAMP     NULL,
-    CONSTRAINT chk_users_role CHECK (role IN ('SHAREHOLDER','COMPANY_ADMIN','SYSTEM_ADMIN','AUDITOR')),
-    CONSTRAINT chk_users_status CHECK (status IN ('ACTIVE','LOCKED','DISABLED'))
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-
--- ---------------------------------------------------------------------
--- 2. COMPANIES  (master list of listed companies / issuers)
--- ---------------------------------------------------------------------
-CREATE TABLE companies (
-    company_id     BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-    name           VARCHAR(150) NOT NULL,
-    sector         VARCHAR(100),
-    isin           VARCHAR(12)  NOT NULL UNIQUE,
-    rta_name       VARCHAR(150),               -- Registrar & Transfer Agent servicing this company
-    exchange_name  VARCHAR(20),                -- e.g. NSE, BSE  (named exchange_name: EXCHANGE is a reserved word in MySQL 8)
-    created_at     TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-
--- ---------------------------------------------------------------------
--- 3. COMPANY_LINKS  (maps a user's identity to their record at each company/RTA)
---    This is the join that makes "one password -> many companies" possible.
--- ---------------------------------------------------------------------
-CREATE TABLE company_links (
-    link_id           BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-    user_id           BIGINT UNSIGNED NOT NULL,
-    company_id        BIGINT UNSIGNED NOT NULL,
-    folio_no          VARCHAR(30),
-    dp_id             VARCHAR(20),                 -- Depository Participant ID (demat)
-    client_id_at_rta  VARCHAR(30),                 -- shareholder's ID in that RTA's own system
-    linked_date       TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE KEY uq_company_links (user_id, company_id),
-    CONSTRAINT fk_cl_user FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE,
-    CONSTRAINT fk_cl_company FOREIGN KEY (company_id) REFERENCES companies(company_id) ON DELETE CASCADE
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-CREATE INDEX idx_company_links_user ON company_links(user_id);
-CREATE INDEX idx_company_links_company ON company_links(company_id);
-
--- ---------------------------------------------------------------------
--- 4. HOLDINGS  (current position per company link — 1:1 with company_links)
--- ---------------------------------------------------------------------
-CREATE TABLE holdings (
-    holding_id        BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-    link_id           BIGINT UNSIGNED NOT NULL UNIQUE,
-    quantity          DECIMAL(18,0) NOT NULL DEFAULT 0,
-    avg_cost          DECIMAL(14,4) NOT NULL DEFAULT 0,
-    current_price     DECIMAL(14,4) NOT NULL DEFAULT 0,
-    is_pledged        TINYINT(1) NOT NULL DEFAULT 0,
-    lock_in_until     DATE,
-    last_price_update TIMESTAMP NULL,
-    CONSTRAINT fk_h_link FOREIGN KEY (link_id) REFERENCES company_links(link_id) ON DELETE CASCADE
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-
--- ---------------------------------------------------------------------
--- 5. TRANSACTIONS  (ledger of buy/sell/transfer/transmission/bonus/split)
--- ---------------------------------------------------------------------
-CREATE TABLE transactions (
-    txn_id       BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-    link_id      BIGINT UNSIGNED NOT NULL,
-    txn_type     VARCHAR(20) NOT NULL,
-    quantity     DECIMAL(18,0) NOT NULL,
-    price        DECIMAL(14,4),
-    txn_date     DATE NOT NULL,
-    remarks      VARCHAR(255),
-    created_at   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT fk_t_link FOREIGN KEY (link_id) REFERENCES company_links(link_id) ON DELETE CASCADE,
-    CONSTRAINT chk_txn_type CHECK (txn_type IN ('BUY','SELL','TRANSFER_IN','TRANSFER_OUT','TRANSMISSION','BONUS','SPLIT'))
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-CREATE INDEX idx_txn_link_date ON transactions(link_id, txn_date);
-
--- ---------------------------------------------------------------------
--- 6. DIVIDENDS  (declared at company level, one row per declaration)
--- ---------------------------------------------------------------------
-CREATE TABLE dividends (
-    dividend_id      BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-    company_id       BIGINT UNSIGNED NOT NULL,
-    dividend_type    VARCHAR(20) NOT NULL DEFAULT 'FINAL',
-    per_share_amount DECIMAL(10,4) NOT NULL,
-    record_date      DATE NOT NULL,
-    payment_date     DATE,
-    announced_at     TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT fk_d_company FOREIGN KEY (company_id) REFERENCES companies(company_id) ON DELETE CASCADE,
-    CONSTRAINT chk_dividend_type CHECK (dividend_type IN ('INTERIM','FINAL','SPECIAL'))
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-
--- ---------------------------------------------------------------------
--- 7. DIVIDEND_CREDITS  (per-shareholder payout derived from a dividend + holding)
--- ---------------------------------------------------------------------
-CREATE TABLE dividend_credits (
-    credit_id         BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-    dividend_id       BIGINT UNSIGNED NOT NULL,
-    link_id           BIGINT UNSIGNED NOT NULL,
-    quantity_eligible DECIMAL(18,0) NOT NULL,
-    gross_amount      DECIMAL(14,2) NOT NULL,
-    tds_amount        DECIMAL(14,2) NOT NULL DEFAULT 0,
-    net_amount        DECIMAL(14,2) NOT NULL,
-    status            VARCHAR(15) NOT NULL DEFAULT 'PENDING',
-    credited_date     DATE,
-    UNIQUE KEY uq_dividend_credits (dividend_id, link_id),
-    CONSTRAINT fk_dc_dividend FOREIGN KEY (dividend_id) REFERENCES dividends(dividend_id) ON DELETE CASCADE,
-    CONSTRAINT fk_dc_link FOREIGN KEY (link_id) REFERENCES company_links(link_id) ON DELETE CASCADE,
-    CONSTRAINT chk_dc_status CHECK (status IN ('PENDING','PAID','FAILED'))
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-
--- ---------------------------------------------------------------------
--- 8. CORPORATE_ACTIONS  (AGM/EGM, bonus, split, buyback, rights issue, etc.)
--- ---------------------------------------------------------------------
-CREATE TABLE corporate_actions (
-    action_id      BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-    company_id     BIGINT UNSIGNED NOT NULL,
-    action_type    VARCHAR(30) NOT NULL,
-    description    VARCHAR(500),
-    record_date    DATE,
-    effective_date DATE,
-    created_at     TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT fk_ca_company FOREIGN KEY (company_id) REFERENCES companies(company_id) ON DELETE CASCADE,
-    CONSTRAINT chk_action_type CHECK (action_type IN ('AGM','EGM','BONUS','SPLIT','BUYBACK','RIGHTS_ISSUE','MERGER','OTHER'))
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-
--- ---------------------------------------------------------------------
--- 9. VOTING_RESOLUTIONS  (e-voting items, optionally tied to a corporate action)
--- ---------------------------------------------------------------------
-CREATE TABLE voting_resolutions (
-    resolution_id       BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-    company_id          BIGINT UNSIGNED NOT NULL,
-    corporate_action_id BIGINT UNSIGNED,
-    resolution_text     VARCHAR(500) NOT NULL,
-    voting_start        TIMESTAMP NOT NULL,
-    voting_end          TIMESTAMP NOT NULL,
-    status              VARCHAR(15) NOT NULL DEFAULT 'OPEN',
-    CONSTRAINT fk_vr_company FOREIGN KEY (company_id) REFERENCES companies(company_id) ON DELETE CASCADE,
-    CONSTRAINT fk_vr_action FOREIGN KEY (corporate_action_id) REFERENCES corporate_actions(action_id) ON DELETE SET NULL,
-    CONSTRAINT chk_vr_status CHECK (status IN ('OPEN','CLOSED','WITHDRAWN'))
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-
--- ---------------------------------------------------------------------
--- 10. VOTES  (a shareholder's cast vote on a resolution — one per user/resolution)
--- ---------------------------------------------------------------------
-CREATE TABLE votes (
-    vote_id       BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-    user_id       BIGINT UNSIGNED NOT NULL,
-    resolution_id BIGINT UNSIGNED NOT NULL,
-    choice_value  VARCHAR(10) NOT NULL,   -- named choice_value: CHOICE reads oddly as bare column but is fine; kept distinct for clarity
-    cast_at       TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE KEY uq_votes (user_id, resolution_id),
-    CONSTRAINT fk_v_user FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE,
-    CONSTRAINT fk_v_resolution FOREIGN KEY (resolution_id) REFERENCES voting_resolutions(resolution_id) ON DELETE CASCADE,
-    CONSTRAINT chk_v_choice CHECK (choice_value IN ('FOR','AGAINST','ABSTAIN'))
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-
--- ---------------------------------------------------------------------
--- 11. DOCUMENTS  (annual reports, notices, statements published per company)
--- ---------------------------------------------------------------------
-CREATE TABLE documents (
-    document_id     BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-    company_id      BIGINT UNSIGNED NOT NULL,
-    title           VARCHAR(200) NOT NULL,
-    doc_type        VARCHAR(30) NOT NULL,
-    file_url        VARCHAR(500) NOT NULL,
-    published_date  DATE NOT NULL DEFAULT (CURRENT_DATE),
-    CONSTRAINT fk_doc_company FOREIGN KEY (company_id) REFERENCES companies(company_id) ON DELETE CASCADE,
-    CONSTRAINT chk_doc_type CHECK (doc_type IN ('ANNUAL_REPORT','AGM_NOTICE','DIVIDEND_STATEMENT','TAX_STATEMENT','OTHER'))
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-
--- ---------------------------------------------------------------------
--- 12. GRIEVANCES  (shareholder service requests / complaints, tracked to SLA)
--- ---------------------------------------------------------------------
-CREATE TABLE grievances (
-    grievance_id  BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-    user_id       BIGINT UNSIGNED NOT NULL,
-    company_id    BIGINT UNSIGNED,
-    category      VARCHAR(40) NOT NULL,
-    description   VARCHAR(1000) NOT NULL,
-    status        VARCHAR(15) NOT NULL DEFAULT 'OPEN',
-    created_at    TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    sla_due_date  DATE,
-    resolved_at   TIMESTAMP NULL,
-    CONSTRAINT fk_g_user FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE,
-    CONSTRAINT fk_g_company FOREIGN KEY (company_id) REFERENCES companies(company_id) ON DELETE SET NULL,
-    CONSTRAINT chk_g_category CHECK (category IN ('BANK_MANDATE','ADDRESS_CHANGE','NOMINEE_UPDATE','DIVIDEND_NOT_RECEIVED','OTHER')),
-    CONSTRAINT chk_g_status CHECK (status IN ('OPEN','IN_PROGRESS','RESOLVED','CLOSED'))
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-
--- ---------------------------------------------------------------------
--- 12A. COMPANY_MESSAGES  (direct shareholder -> company contact, outside the
---      formal grievance/SLA workflow — e.g. a quick query to the IR desk)
--- ---------------------------------------------------------------------
-CREATE TABLE company_messages (
-    message_id      BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-    user_id         BIGINT UNSIGNED NOT NULL,
-    company_id      BIGINT UNSIGNED NOT NULL,
-    subject         VARCHAR(200) NOT NULL,
-    message_body    VARCHAR(2000) NOT NULL,
-    reference_no    VARCHAR(20) NOT NULL UNIQUE,       -- e.g. MSG-482913
-    delivery_status VARCHAR(15) NOT NULL DEFAULT 'DELIVERED',
-    company_read_at TIMESTAMP NULL,                    -- set when the company admin opens it
-    created_at      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT fk_cm_user FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE,
-    CONSTRAINT fk_cm_company FOREIGN KEY (company_id) REFERENCES companies(company_id) ON DELETE CASCADE,
-    CONSTRAINT chk_cm_status CHECK (delivery_status IN ('QUEUED','DELIVERED','FAILED'))
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-CREATE INDEX idx_company_messages_user ON company_messages(user_id);
-CREATE INDEX idx_company_messages_company ON company_messages(company_id);
-
--- ---------------------------------------------------------------------
--- 13. NOTIFICATIONS  (alerts: dividend, AGM, voting deadline, KYC expiry,
---      company-message delivery/reply, grievance updates, etc.)
--- ---------------------------------------------------------------------
-CREATE TABLE notifications (
-    notification_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-    user_id         BIGINT UNSIGNED NOT NULL,
-    type            VARCHAR(30) NOT NULL,
-    message         VARCHAR(300) NOT NULL,
-    source_type     VARCHAR(30),
-    source_id       BIGINT UNSIGNED,
-    is_read         TINYINT(1) NOT NULL DEFAULT 0,
-    created_at      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT fk_n_user FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE,
-    CONSTRAINT chk_n_type CHECK (type IN ('DIVIDEND','AGM','VOTING_DEADLINE','KYC_EXPIRY','GRIEVANCE_UPDATE','COMPANY_MESSAGE','GENERAL'))
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-
--- ---------------------------------------------------------------------
--- 14. AUDIT_LOGS  (immutable trail for logins, votes, and data changes)
--- ---------------------------------------------------------------------
-CREATE TABLE audit_logs (
-    log_id       BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-    user_id      BIGINT UNSIGNED,
-    action_type  VARCHAR(50) NOT NULL,       -- e.g. LOGIN, VOTE_CAST, PROFILE_UPDATE
-    entity_type  VARCHAR(50),                -- e.g. 'votes', 'grievances'
-    entity_id    BIGINT UNSIGNED,
-    ip_address   VARCHAR(45),
-    details      JSON,
-    created_at   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT fk_al_user FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE SET NULL
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-CREATE INDEX idx_audit_user_date ON audit_logs(user_id, created_at);
-
--- =====================================================================
--- Sample helper view: consolidated portfolio value per user
--- =====================================================================
-CREATE VIEW v_user_portfolio AS
-SELECT
-    u.user_id,
-    u.full_name,
-    c.name           AS company_name,
-    h.quantity,
-    h.avg_cost,
-    h.current_price,
-    (h.quantity * h.current_price) AS current_value,
-    (h.quantity * (h.current_price - h.avg_cost)) AS unrealized_gain
-FROM users u
-JOIN company_links cl ON cl.user_id = u.user_id
-JOIN holdings h        ON h.link_id = cl.link_id
-JOIN companies c        ON c.company_id = cl.company_id;
-
+DROP TABLE IF EXISTS `contact_messages`;
+DROP TABLE IF EXISTS `grievance_messages`;
+DROP TABLE IF EXISTS `grievances`;
+DROP TABLE IF EXISTS `votes`;
+DROP TABLE IF EXISTS `resolutions`;
+DROP TABLE IF EXISTS `share_holdings`;
+DROP TABLE IF EXISTS `companies`;
+DROP TABLE IF EXISTS `users`;
 SET FOREIGN_KEY_CHECKS = 1;
+
+-- 1. Users Table (Registrar Admin & Shareholders)
+CREATE TABLE `users` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `name` VARCHAR(120) NOT NULL,
+  `email` VARCHAR(150) NOT NULL UNIQUE,
+  `password` VARCHAR(255) NOT NULL,
+  `role` ENUM('admin', 'shareholder') NOT NULL DEFAULT 'shareholder',
+  `phone` VARCHAR(30) NULL,
+  `folio_number` VARCHAR(50) NULL UNIQUE,
+  `pan_number` VARCHAR(30) NULL,
+  `address` TEXT NULL,
+  `bank_name` VARCHAR(100) NULL,
+  `bank_account_no` VARCHAR(50) NULL,
+  `kyc_status` ENUM('pending', 'verified', 'rejected') NOT NULL DEFAULT 'pending',
+  `kyc_document` VARCHAR(255) NULL,
+  `kyc_notes` TEXT NULL,
+  `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 2. Companies Table
+CREATE TABLE `companies` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `name` VARCHAR(200) NOT NULL,
+  `symbol` VARCHAR(30) NOT NULL UNIQUE,
+  `cin` VARCHAR(50) NOT NULL UNIQUE,
+  `isin` VARCHAR(50) NOT NULL UNIQUE,
+  `face_value` DECIMAL(10,2) NOT NULL DEFAULT 10.00,
+  `market_price` DECIMAL(12,2) NOT NULL DEFAULT 100.00,
+  `total_shares` BIGINT NOT NULL DEFAULT 1000000,
+  `contact_email` VARCHAR(150) NOT NULL,
+  `description` TEXT NULL,
+  `sector` VARCHAR(100) DEFAULT 'Technology',
+  `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 3. Share Holdings Table (All company shares mapped to shareholder)
+CREATE TABLE `share_holdings` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `user_id` INT NOT NULL,
+  `company_id` INT NOT NULL,
+  `folio_number` VARCHAR(50) NOT NULL,
+  `quantity` INT NOT NULL DEFAULT 0,
+  `avg_buy_price` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `certificate_no` VARCHAR(60) NOT NULL,
+  `allotment_date` DATE NOT NULL,
+  `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  FOREIGN KEY (`user_id`) REFERENCES `users`(`id`) ON DELETE CASCADE,
+  FOREIGN KEY (`company_id`) REFERENCES `companies`(`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 4. Resolutions Table (E-Voting Agendas)
+CREATE TABLE `resolutions` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `company_id` INT NOT NULL,
+  `title` VARCHAR(255) NOT NULL,
+  `description` TEXT NOT NULL,
+  `resolution_type` ENUM('Ordinary', 'Special') NOT NULL DEFAULT 'Ordinary',
+  `start_date` DATETIME NOT NULL,
+  `end_date` DATETIME NOT NULL,
+  `status` ENUM('active', 'closed') NOT NULL DEFAULT 'active',
+  `created_by` INT NULL,
+  `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY (`company_id`) REFERENCES `companies`(`id`) ON DELETE CASCADE,
+  FOREIGN KEY (`created_by`) REFERENCES `users`(`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 5. Votes Table (Weighted by share count)
+CREATE TABLE `votes` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `resolution_id` INT NOT NULL,
+  `user_id` INT NOT NULL,
+  `vote_choice` ENUM('FOR', 'AGAINST', 'ABSTAIN') NOT NULL,
+  `shares_counted` INT NOT NULL DEFAULT 1,
+  `voted_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  `ip_address` VARCHAR(45) NULL,
+  UNIQUE KEY `unique_vote` (`resolution_id`, `user_id`),
+  FOREIGN KEY (`resolution_id`) REFERENCES `resolutions`(`id`) ON DELETE CASCADE,
+  FOREIGN KEY (`user_id`) REFERENCES `users`(`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 6. Grievances Table (Support / Complaints Desk)
+CREATE TABLE `grievances` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `user_id` INT NOT NULL,
+  `company_id` INT NOT NULL,
+  `ticket_number` VARCHAR(50) NOT NULL UNIQUE,
+  `category` ENUM('Dividend', 'Share Transfer', 'Dematerialisation', 'Annual Report', 'Address Change', 'General') NOT NULL DEFAULT 'General',
+  `subject` VARCHAR(255) NOT NULL,
+  `status` ENUM('open', 'in_progress', 'resolved', 'closed') NOT NULL DEFAULT 'open',
+  `priority` ENUM('low', 'medium', 'high') NOT NULL DEFAULT 'medium',
+  `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  FOREIGN KEY (`user_id`) REFERENCES `users`(`id`) ON DELETE CASCADE,
+  FOREIGN KEY (`company_id`) REFERENCES `companies`(`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 7. Grievance Messages (Threaded reply trail)
+CREATE TABLE `grievance_messages` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `grievance_id` INT NOT NULL,
+  `sender_id` INT NOT NULL,
+  `sender_role` ENUM('admin', 'shareholder') NOT NULL,
+  `message` TEXT NOT NULL,
+  `attachment` VARCHAR(255) NULL,
+  `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY (`grievance_id`) REFERENCES `grievances`(`id`) ON DELETE CASCADE,
+  FOREIGN KEY (`sender_id`) REFERENCES `users`(`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 8. Direct Contact Messages
+CREATE TABLE `contact_messages` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `user_id` INT NOT NULL,
+  `company_id` INT NOT NULL,
+  `subject` VARCHAR(255) NOT NULL,
+  `message` TEXT NOT NULL,
+  `reply` TEXT NULL,
+  `status` ENUM('unread', 'replied') NOT NULL DEFAULT 'unread',
+  `replied_by` INT NULL,
+  `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  `replied_at` DATETIME NULL,
+  FOREIGN KEY (`user_id`) REFERENCES `users`(`id`) ON DELETE CASCADE,
+  FOREIGN KEY (`company_id`) REFERENCES `companies`(`id`) ON DELETE CASCADE,
+  FOREIGN KEY (`replied_by`) REFERENCES `users`(`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- =======================================================
+-- SEED DATA
+-- Default Passwords:
+-- Admin: admin123
+-- Shareholders: shareholder123
+-- =======================================================
+
+-- Seed Users
+INSERT INTO `users` (`id`, `name`, `email`, `password`, `role`, `phone`, `folio_number`, `pan_number`, `address`, `bank_name`, `bank_account_no`, `kyc_status`, `kyc_notes`) VALUES
+(1, 'Central Registrar Admin (RTA)', 'admin@registrar.com', '$2y$10$wE68/bZz6r4Gk3oV2u2nRe0JjU1Uj.6G4U01P19mK0X1K7C71UeG6', 'admin', '+1 (800) 555-0199', 'RTA-HQ-001', 'AAACR1234A', 'Corporate Towers, 7th Floor, Financial District', 'National Reserve Bank', '998877665544', 'verified', 'Official Registrar of Companies'),
+(2, 'John Doe (Shareholder)', 'john.shareholder@gmail.com', '$2y$10$wE68/bZz6r4Gk3oV2u2nRe0JjU1Uj.6G4U01P19mK0X1K7C71UeG6', 'shareholder', '+1 (555) 234-5678', 'FOL-APX-88219', 'ABCDE1234F', '742 Evergreen Terrace, Springfield', 'Chase Bank', '123456789012', 'verified', 'KYC verified via National ID and Bank Records'),
+(3, 'Sarah Jenkins (Shareholder)', 'sarah.investor@gmail.com', '$2y$10$wE68/bZz6r4Gk3oV2u2nRe0JjU1Uj.6G4U01P19mK0X1K7C71UeG6', 'shareholder', '+1 (555) 987-6543', 'FOL-HRE-99042', 'FGHIJ5678K', '104 Park Avenue, New York, NY', 'Bank of America', '456789012345', 'pending', 'Submitted PAN card copy awaiting Registrar approval'),
+(4, 'Michael Chang (Shareholder)', 'michael.chang@gmail.com', '$2y$10$wE68/bZz6r4Gk3oV2u2nRe0JjU1Uj.6G4U01P19mK0X1K7C71UeG6', 'shareholder', '+1 (555) 432-1098', 'FOL-TGL-55102', 'LMNOP9012Q', '45 Ocean Drive, Miami, FL', 'Wells Fargo', '789012345678', 'verified', 'KYC validated with Demat depository');
+
+-- Seed Companies
+INSERT INTO `companies` (`id`, `name`, `symbol`, `cin`, `isin`, `face_value`, `market_price`, `total_shares`, `contact_email`, `description`, `sector`) VALUES
+(1, 'Apex Technologies Limited', 'APEX', 'L72200MH2010PLC123456', 'INE123A01019', 10.00, 485.50, 5000000, 'investors@apextech.com', 'Leading enterprise AI and cloud solutions provider.', 'Information Technology'),
+(2, 'Horizon Green Energy Corp', 'HREN', 'L40100DL2014PLC234567', 'INE234B01027', 10.00, 240.25, 8000000, 'secretarial@horizonenergy.com', 'Pioneering solar, wind and clean hydrogen renewable assets.', 'Energy & Utilities'),
+(3, 'Titan Global Logistics Ltd', 'TGL', 'L63000KA2012PLC345678', 'INE345C01035', 5.00, 315.80, 3500000, 'shares@titanlogistics.com', 'Global freight forwarding and multimodal supply chain network.', 'Logistics & Supply'),
+(4, 'Nexus Pharmaceuticals Inc', 'NEXUS', 'L24230GJ2008PLC456789', 'INE456D01043', 2.00, 890.00, 2000000, 'registrar@nexuspharma.com', 'Next-generation biopharma and therapeutics research.', 'Healthcare & Pharma');
+
+-- Seed Multi-Company Share Holdings
+-- John Doe (ID: 2) holds shares in 3 companies: APEX (450 shares), HREN (1,200 shares), TGL (300 shares)
+-- Sarah Jenkins (ID: 3) holds shares in 2 companies: APEX (150 shares), NEXUS (80 shares)
+-- Michael Chang (ID: 4) holds shares in 2 companies: HREN (500 shares), TGL (650 shares)
+INSERT INTO `share_holdings` (`id`, `user_id`, `company_id`, `folio_number`, `quantity`, `avg_buy_price`, `certificate_no`, `allotment_date`) VALUES
+(1, 2, 1, 'FOL-APX-88219', 450, 410.00, 'CERT-APX-00452', '2023-03-15'),
+(2, 2, 2, 'FOL-HRE-88219', 1200, 195.50, 'CERT-HRE-01194', '2023-07-20'),
+(3, 2, 3, 'FOL-TGL-88219', 300, 280.00, 'CERT-TGL-00871', '2024-01-10'),
+(4, 3, 1, 'FOL-APX-99042', 150, 430.00, 'CERT-APX-00789', '2023-11-05'),
+(5, 3, 4, 'FOL-NEX-99042', 80, 810.00, 'CERT-NEX-00213', '2024-02-18'),
+(6, 4, 2, 'FOL-HRE-55102', 500, 205.00, 'CERT-HRE-01450', '2023-09-12'),
+(7, 4, 3, 'FOL-TGL-55102', 650, 290.00, 'CERT-TGL-00992', '2024-03-01');
+
+-- Seed Resolutions (E-Voting)
+INSERT INTO `resolutions` (`id`, `company_id`, `title`, `description`, `resolution_type`, `start_date`, `end_date`, `status`, `created_by`) VALUES
+(1, 1, 'Approval of Annual Financial Statements & Dividend of $4.50/share', 'To receive, consider and adopt the audited Balance Sheet as at March 31 and the Profit and Loss Account for the year ended along with the Reports of the Directors and Auditors thereon and declare a final dividend.', 'Ordinary', '2026-08-01 09:00:00', '2026-09-30 17:00:00', 'active', 1),
+(2, 1, 'Appointment of M/s PriceWaterhouse as Statutory Auditors', 'To appoint M/s PriceWaterhouse & Co LLP, Chartered Accountants, as the Statutory Auditors of the Company to hold office from the conclusion of this 15th AGM until the conclusion of the 20th AGM.', 'Ordinary', '2026-08-01 09:00:00', '2026-09-30 17:00:00', 'active', 1),
+(3, 2, 'Issuance of Green Bonds for $50 Million Clean Hydrogen Expansion', 'Special Resolution pursuant to Section 62(1)(c) and other applicable provisions for private placement of non-convertible debentures/green bonds to finance 500MW solar-to-hydrogen plant.', 'Special', '2026-08-10 09:00:00', '2026-09-25 18:00:00', 'active', 1),
+(4, 3, 'Re-appointment of Managing Director Mr. Robert Vance for 3 Years', 'To approve re-appointment and remuneration package of Robert Vance as Managing Director & CEO from October 1, 2026 to September 30, 2029.', 'Special', '2026-08-15 10:00:00', '2026-09-15 18:00:00', 'active', 1);
+
+-- Seed Votes Cast (Sarah voted FOR on Apex, Michael voted FOR on Horizon)
+INSERT INTO `votes` (`id`, `resolution_id`, `user_id`, `vote_choice`, `shares_counted`, `voted_at`, `ip_address`) VALUES
+(1, 1, 3, 'FOR', 150, '2026-08-12 11:30:00', '192.168.1.45'),
+(2, 3, 4, 'FOR', 500, '2026-08-14 14:15:00', '192.168.1.88');
+
+-- Seed Grievances
+INSERT INTO `grievances` (`id`, `user_id`, `company_id`, `ticket_number`, `category`, `subject`, `status`, `priority`, `created_at`) VALUES
+(1, 2, 1, 'TKT-2026-0801', 'Dividend', 'Non-receipt of Dividend Warrant for FY 2025-26', 'in_progress', 'high', '2026-08-10 10:20:00'),
+(2, 2, 2, 'TKT-2026-0802', 'Dematerialisation', 'Assistance with converting physical certificate to Demat', 'resolved', 'medium', '2026-08-05 14:35:00'),
+(3, 3, 1, 'TKT-2026-0803', 'Annual Report', 'Request for hard copy of Annual Report 2026', 'open', 'low', '2026-08-18 09:12:00');
+
+-- Seed Grievance Conversation Messages
+INSERT INTO `grievance_messages` (`id`, `grievance_id`, `sender_id`, `sender_role`, `message`, `created_at`) VALUES
+(1, 1, 2, 'shareholder', 'Hello Registrar, I have not received my dividend payout of $4.50 per share for my 450 shares in Apex Tech. My bank details are updated on the portal.', '2026-08-10 10:20:00'),
+(2, 1, 1, 'admin', 'Dear Mr. John Doe, We have verified your record. The ECS mandate returned an IFSC update requirement. We have re-queued the transfer to your Chase Bank account ending in 9012. It will reflect in 48 banking hours.', '2026-08-11 11:45:00'),
+(3, 2, 2, 'shareholder', 'Could you please provide the DRF (Demat Request Form) and procedure for Horizon Energy shares?', '2026-08-05 14:35:00'),
+(4, 2, 1, 'admin', 'Dear Shareholder, Please submit the physical certificate along with DRF duly signed to our corporate office. We have sent the form instructions to your registered email.', '2026-08-06 16:00:00'),
+(5, 3, 3, 'shareholder', 'I would like a printed copy of Apex Technologies Integrated Annual Report mailed to my postal address.', '2026-08-18 09:12:00');
+
+-- Seed Contact Messages
+INSERT INTO `contact_messages` (`id`, `user_id`, `company_id`, `subject`, `message`, `reply`, `status`, `replied_by`, `created_at`, `replied_at`) VALUES
+(1, 2, 3, 'Query regarding Q2 Investor Conference Call Schedule', 'When will Titan Global Logistics be hosting the Q2 earnings conference call for retail shareholders?', 'Dear Mr. Doe, The Q2 investor call is scheduled for September 28 at 4:00 PM EST. Webcast link has been posted in company announcements.', 'replied', 1, '2026-08-12 16:30:00', '2026-08-13 10:15:00'),
+(2, 3, 4, 'Change in tax deduction certificate request', 'Please send the TDS certificate for dividend withheld during last financial quarter.', NULL, 'unread', NULL, '2026-08-19 14:20:00', NULL);
